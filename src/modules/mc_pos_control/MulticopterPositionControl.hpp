@@ -64,7 +64,11 @@
 #include <uORB/topics/vehicle_attitude_setpoint.h>
 #include <uORB/topics/vehicle_constraints.h>
 #include <uORB/topics/vehicle_control_mode.h>
+#include <uORB/topics/control_allocator_status.h>
+#include <uORB/topics/manual_control_setpoint.h>
+#include <uORB/topics/vehicle_attitude.h>
 #include <uORB/topics/vehicle_land_detected.h>
+#include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_local_position_setpoint.h>
 
@@ -108,6 +112,10 @@ private:
 	uORB::Subscription _vehicle_constraints_sub{ORB_ID(vehicle_constraints)};
 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+	uORB::Subscription _manual_control_setpoint_sub{ORB_ID(manual_control_setpoint)};
+	uORB::Subscription _control_allocator_status_sub{ORB_ID(control_allocator_status)};
+	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
 
 	hrt_abstime _time_stamp_last_loop{0};		/**< time stamp of last loop iteration */
 	hrt_abstime _time_position_control_enabled{0};
@@ -189,7 +197,19 @@ private:
 
 		(ParamFloat<px4::params::MPC_XY_ERR_MAX>) _param_mpc_xy_err_max,
 		(ParamFloat<px4::params::MPC_YAWRAUTO_MAX>) _param_mpc_yawrauto_max,
-		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc
+		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc,
+
+		(ParamBool<px4::params::MC_VEC_EN>)         _param_mc_vec_en,
+		(ParamInt<px4::params::MC_VEC_MODE_SW>)     _param_mc_vec_mode_sw,
+		(ParamInt<px4::params::MC_VEC_ATT_SW>)      _param_mc_vec_att_sw,
+		(ParamFloat<px4::params::MC_VEC_ATT_MAX>)   _param_mc_vec_att_max,
+		(ParamFloat<px4::params::MC_VEC_ATT_SUM>)   _param_mc_vec_att_sum,
+		(ParamFloat<px4::params::MC_VEC_ATT_RATE>)  _param_mc_vec_att_rate,
+		(ParamFloat<px4::params::MC_VEC_ATT_SLEW>)  _param_mc_vec_att_slew,
+		(ParamFloat<px4::params::MC_VEC_TKO_HGT>)   _param_mc_vec_tko_hgt,
+		(ParamFloat<px4::params::MC_VEC_ACC_XY>)    _param_mc_vec_acc_xy,
+		(ParamFloat<px4::params::MC_VEC_ACC_Z>)     _param_mc_vec_acc_z,
+		(ParamFloat<px4::params::MAN_DEADZONE>)     _param_man_deadzone
 	);
 
 	math::WelfordMean<float> _sample_interval_s{};
@@ -219,6 +239,14 @@ private:
 	static constexpr float MAX_SAFE_TILT_DEG = 89.f; // Numerical issues above this value due to tanf
 
 	SlewRate<float> _tilt_limit_slew_rate;
+
+	// Vectored independent roll/pitch attitude state (FRD rad)
+	matrix::Vector2f _vec_target_rp{};
+	matrix::Vector2f _vec_cmd_rp{};
+	bool _vec_airborne{false};
+	bool _vec_was_active{false};
+	bool _vec_origin_valid{false};
+	float _vec_takeoff_origin_z{0.f};
 
 	uint8_t _vxy_reset_counter{0};
 	uint8_t _vz_reset_counter{0};

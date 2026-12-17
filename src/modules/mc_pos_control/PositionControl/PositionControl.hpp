@@ -186,6 +186,28 @@ public:
 	void getAttitudeSetpoint(vehicle_attitude_setpoint_s &attitude_setpoint) const;
 
 	/**
+	 * Enable vectored decoupled 3D force mode (independent attitude and 3-axis thrust).
+	 */
+	void setVectoredMode(bool enabled, float acc_max_xy, float acc_max_z)
+	{
+		_vectored_mode = enabled;
+		_vec_acc_max_xy = math::max(acc_max_xy, 0.1f);
+		_vec_acc_max_z = math::max(acc_max_z, 0.2f);
+	}
+
+	/**
+	 * Provide allocator unallocated thrust in world NED frame (normalized) for directional anti-windup.
+	 */
+	void setUnallocatedThrustWorld(const matrix::Vector3f &unalloc_thrust_ned);
+
+	/**
+	 * Generate decoupled vectored attitude & 3D body-FRD thrust setpoint using measured attitude.
+	 */
+	void getVectoredAttitudeSetpoint(const matrix::Quatf &measured_q,
+					 const matrix::Vector2f &cmd_rp_rad,
+					 vehicle_attitude_setpoint_s &attitude_setpoint) const;
+
+	/**
 	 * All setpoints are set to NAN (uncontrolled). Timestampt zero.
 	 */
 	static const trajectory_setpoint_s empty_trajectory_setpoint;
@@ -233,4 +255,10 @@ private:
 	matrix::Vector3f _thr_sp; /**< desired thrust */
 	float _yaw_sp{}; /**< desired heading */
 	float _yawspeed_sp{}; /** desired yaw-speed */
+
+	// Vectored mode state
+	bool _vectored_mode{false};
+	float _vec_acc_max_xy{1.0f};
+	float _vec_acc_max_z{3.0f};
+	matrix::Vector3f _unallocated_acc_ned{};
 };

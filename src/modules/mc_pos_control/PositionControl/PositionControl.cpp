@@ -137,8 +137,79 @@ void PositionControl::_positionControl()
 	_vel_sp(2) = math::constrain(_vel_sp(2), -_lim_vel_up, _lim_vel_down);
 }
 
+void PositionControl::setUnallocatedThrustWorld(const Vector3f &unalloc_thrust_ned)
+{
+	if (unalloc_thrust_ned.isAllFinite() && _hover_thrust > HOVER_THRUST_MIN) {
+		_unallocated_acc_ned = unalloc_thrust_ned * (CONSTANTS_ONE_G / _hover_thrust);
+
+	} else {
+		_unallocated_acc_ned.setZero();
+	}
+}
+
+void PositionControl::getVectoredAttitudeSetpoint(const Quatf &measured_q,
+		const Vector2f &cmd_rp_rad,
+		vehicle_attitude_setpoint_s &attitude_setpoint) const
+{
+	const Quatf q_meas = (measured_q.isAllFinite() && measured_q.norm_squared() > 1e-6f)
+			     ? measured_q.normalized() : Quatf();
+	const Dcmf R_body_to_ned(q_meas);
+	const Vector3f thrust_body_frd = R_body_to_ned.transpose() * _thr_sp;
+
+	const Quatf q_d(Eulerf(cmd_rp_rad(0), cmd_rp_rad(1), _yaw_sp));
+	q_d.copyTo(attitude_setpoint.q_d);
+	thrust_body_frd.copyTo(attitude_setpoint.thrust_body);
+	attitude_setpoint.yaw_sp_move_rate = _yawspeed_sp;
+}
+
 void PositionControl::_velocityControl(const float dt)
 {
+	if (_vectored_mode) {
+		Vector3f vel_error = _vel_sp - _vel;
+		Vector3f acc_sp_velocity = vel_error.emult(_gain_vel_p) + _vel_int - _vel_dot.emult(_gain_vel_d);
+
+		// Combine feed-forward acceleration (if finite) with PID velocity correction
+		ControlMath::addIfNotNanVector3f(_acc_sp, acc_sp_velocity);
+		const Vector3f raw_acc = _acc_sp;
+
+		// Bound horizontal acceleration by norm and vertical acceleration independently
+		const float acc_xy_norm = _acc_sp.xy().norm();
+
+		if (acc_xy_norm > _vec_acc_max_xy) {
+			_acc_sp.xy() *= (_vec_acc_max_xy / acc_xy_norm);
+		}
+
+		_acc_sp(2) = math::constrain(_acc_sp(2), -_vec_acc_max_z, _vec_acc_max_z);
+
+		// Direct 3D normalized NED thrust without tilting the airframe
+		const float thr_per_g = _hover_thrust / CONSTANTS_ONE_G;
+		_thr_sp(0) = _acc_sp(0) * thr_per_g;
+		_thr_sp(1) = _acc_sp(1) * thr_per_g;
+		_thr_sp(2) = (_acc_sp(2) - CONSTANTS_ONE_G) * thr_per_g;
+
+		// Honor ground-contact / takeoff minimum collective thrust clamp
+		if (raw_acc(2) > 50.f) {
+			_thr_sp.setZero();
+			_thr_sp(2) = -_lim_thr_min;
+
+		} else {
+			_thr_sp(2) = math::constrain(_thr_sp(2), -_lim_thr_max, -_lim_thr_min);
+		}
+
+		// Directional anti-windup (including allocator/servo saturation feedback)
+		ControlMath::setZeroIfNanVector3f(vel_error);
+		const Vector3f tracking = raw_acc - _acc_sp + _unallocated_acc_ned;
+
+		for (int i = 0; i < 3; ++i) {
+			const bool blocked = (vel_error(i) * tracking(i) > 1e-5f) && (vel_error(i) * _vel_int(i) >= 0.f);
+			const float int_err = blocked ? 0.f : vel_error(i);
+			_vel_int(i) = math::constrain(_vel_int(i) + _gain_vel_i(i) * int_err * dt,
+						      -CONSTANTS_ONE_G, CONSTANTS_ONE_G);
+		}
+
+		return;
+	}
+
 	// Constrain vertical velocity integral
 	_vel_int(2) = math::constrain(_vel_int(2), -CONSTANTS_ONE_G, CONSTANTS_ONE_G);
 

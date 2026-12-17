@@ -98,6 +98,9 @@ private:
 	uORB::Subscription _failsafe_flags_sub{ORB_ID(failsafe_flags)};
 
 	DEFINE_PARAMETERS(
-		(ParamFloat<px4::params::MAN_DEADZONE>) _param_man_deadzone
+		(ParamFloat<px4::params::MAN_DEADZONE>) _param_man_deadzone,
+		(ParamBool<px4::params::MC_VEC_EN>) _param_mc_vec_en,
+		(ParamInt<px4::params::MC_VEC_MODE_SW>) _param_mc_vec_mode_sw,
+		(ParamInt<px4::params::MC_VEC_ATT_SW>) _param_mc_vec_att_sw
 	)
 };

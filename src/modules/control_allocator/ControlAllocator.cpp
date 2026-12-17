@@ -273,6 +273,10 @@ ControlAllocator::update_effectiveness_source()
 			tmp = new ActuatorEffectivenessSpacecraft(this);
 			break;
 
+		case EffectivenessSource::VECTORED_QUAD:
+			tmp = new ActuatorEffectivenessVectoredQuad(this);
+			break;
+
 		default:
 			PX4_ERR("Unknown airframe");
 			break;
@@ -339,6 +343,7 @@ ControlAllocator::Run()
 		if (_vehicle_status_sub.update(&vehicle_status)) {
 
 			_armed = vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED;
+			_nav_state = vehicle_status.nav_state;
 
 			ActuatorEffectiveness::FlightPhase flight_phase{ActuatorEffectiveness::FlightPhase::HOVER_FLIGHT};
 
@@ -370,6 +375,7 @@ ControlAllocator::Run()
 
 		if (_vehicle_control_mode_sub.update(&vehicle_control_mode)) {
 			_publish_controls = vehicle_control_mode.flag_control_allocation_enabled;
+			_position_control_enabled = vehicle_control_mode.flag_multicopter_position_control_enabled;
 		}
 	}
 
@@ -424,21 +430,100 @@ ControlAllocator::Run()
 			}
 		}
 
-		for (int i = 0; i < _num_control_allocation; ++i) {
+		if (_effectiveness_source_id == EffectivenessSource::VECTORED_QUAD) {
+			auto *vec_eff = static_cast<ActuatorEffectivenessVectoredQuad *>(_actuator_effectiveness);
 
-			_control_allocation[i]->setControlSetpoint(c[i]);
+			// Check unified in-flight switch + flight-mode gate:
+			// Only engage nonlinear vectored allocation when MC_VEC_EN=1, mode switch is HIGH (or 0),
+			// position control is active, and not in Land/Descend/RTL. Otherwise lock servos to 0 deg
+			// and run stock PX4 fixed-0deg sequential desaturation on the 4 motors!
+			bool switch_allows = false;
 
-			// Do allocation
-			_control_allocation[i]->allocate();
-			_actuator_effectiveness->allocateAuxilaryControls(dt, i, _control_allocation[i]->_actuator_sp); //flaps and spoilers
-			_actuator_effectiveness->updateSetpoint(c[i], i, _control_allocation[i]->_actuator_sp,
-								_control_allocation[i]->getActuatorMin(), _control_allocation[i]->getActuatorMax());
+			if (_param_mc_vec_en.get()) {
+				const int32_t mode_sw = _param_mc_vec_mode_sw.get();
 
-			if (_has_slew_rate) {
-				_control_allocation[i]->applySlewRateLimit(dt);
+				if (mode_sw == 0) {
+					switch_allows = true;
+
+				} else if (mode_sw >= 1 && mode_sw <= 6) {
+					manual_control_setpoint_s man{};
+
+					if (_manual_control_setpoint_sub.copy(&man) && man.valid) {
+						const float aux_vals[6] {man.aux1, man.aux2, man.aux3, man.aux4, man.aux5, man.aux6};
+						const float aux = aux_vals[mode_sw - 1];
+						switch_allows = PX4_ISFINITE(aux) && (aux > 0.25f);
+					}
+				}
 			}
 
-			_control_allocation[i]->clipActuatorSetpoint();
+			const bool in_land_or_rtl = (_nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_LAND)
+						    || (_nav_state == vehicle_status_s::NAVIGATION_STATE_DESCEND)
+						    || (_nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL)
+						    || (_nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_PRECLAND);
+
+			bool use_vectored = switch_allows && _position_control_enabled && !in_land_or_rtl;
+
+			if (use_vectored) {
+				_control_allocation[0]->setControlSetpoint(c[0]);
+
+				matrix::Dcmf R_body_to_ned;
+				R_body_to_ned.setIdentity();
+				vehicle_attitude_s att{};
+
+				if (_vehicle_attitude_sub.copy(&att)) {
+					const matrix::Quatf q(att.q);
+
+					if (q.isAllFinite() && q.norm_squared() > 1e-6f) {
+						R_body_to_ned = matrix::Dcmf(q.normalized());
+					}
+				}
+
+				use_vectored = vec_eff->allocateVectored(_torque_sp, _thrust_sp, R_body_to_ned, dt, _armed,
+									 _control_allocation[0]->_actuator_sp,
+									 _vectored_unallocated_torque, _vectored_unallocated_thrust,
+									 _vectored_torque_achieved, _vectored_thrust_achieved);
+			}
+
+			_vectored_allocation_active = use_vectored;
+
+			if (!use_vectored) {
+				// Safe conventional fixed-0deg quadrotor fallback (stock PX4 sequential desaturation)
+				vec_eff->stepConventionalZeroServos(dt);
+				matrix::Vector<float, NUM_AXES> c_conv = c[0];
+				c_conv(3) = 0.f;
+				c_conv(4) = 0.f;
+				_control_allocation[0]->setControlSetpoint(c_conv);
+				_control_allocation[0]->allocate();
+				_control_allocation[0]->clipActuatorSetpoint();
+
+				for (int s = 0; s < 4; ++s) {
+					_control_allocation[0]->_actuator_sp(4 + s) = vec_eff->getServoNeutralTrim(s);
+				}
+
+				if (!_armed) {
+					for (int m = 0; m < 4; ++m) {
+						_control_allocation[0]->_actuator_sp(m) = NAN;
+					}
+				}
+			}
+
+		} else {
+			for (int i = 0; i < _num_control_allocation; ++i) {
+
+				_control_allocation[i]->setControlSetpoint(c[i]);
+
+				// Do allocation
+				_control_allocation[i]->allocate();
+				_actuator_effectiveness->allocateAuxilaryControls(dt, i, _control_allocation[i]->_actuator_sp); //flaps and spoilers
+				_actuator_effectiveness->updateSetpoint(c[i], i, _control_allocation[i]->_actuator_sp,
+									_control_allocation[i]->getActuatorMin(), _control_allocation[i]->getActuatorMax());
+
+				if (_has_slew_rate) {
+					_control_allocation[i]->applySlewRateLimit(dt);
+				}
+
+				_control_allocation[i]->clipActuatorSetpoint();
+			}
 		}
 	}
 
@@ -601,29 +686,37 @@ ControlAllocator::publish_control_allocator_status(int matrix_index)
 
 	// TODO: disabled motors (?)
 
-	// Allocated control
-	const matrix::Vector<float, NUM_AXES> &allocated_control = _control_allocation[matrix_index]->getAllocatedControl();
+	if (_effectiveness_source_id == EffectivenessSource::VECTORED_QUAD && _vectored_allocation_active && matrix_index == 0) {
+		_vectored_unallocated_torque.copyTo(control_allocator_status.unallocated_torque);
+		_vectored_unallocated_thrust.copyTo(control_allocator_status.unallocated_thrust);
+		control_allocator_status.torque_setpoint_achieved = _vectored_torque_achieved;
+		control_allocator_status.thrust_setpoint_achieved = _vectored_thrust_achieved;
 
-	// Unallocated control
-	const matrix::Vector<float, NUM_AXES> unallocated_control = _control_allocation[matrix_index]->getControlSetpoint() -
-			allocated_control;
-	control_allocator_status.unallocated_torque[0] = unallocated_control(0);
-	control_allocator_status.unallocated_torque[1] = unallocated_control(1);
-	control_allocator_status.unallocated_torque[2] = unallocated_control(2);
-	control_allocator_status.unallocated_thrust[0] = unallocated_control(3);
-	control_allocator_status.unallocated_thrust[1] = unallocated_control(4);
-	control_allocator_status.unallocated_thrust[2] = unallocated_control(5);
+	} else {
+		// Allocated control
+		const matrix::Vector<float, NUM_AXES> &allocated_control = _control_allocation[matrix_index]->getAllocatedControl();
 
-	// override control_allocator_status in customized saturation logic for certain effectiveness types
-	_actuator_effectiveness->getUnallocatedControl(matrix_index, control_allocator_status);
+		// Unallocated control
+		const matrix::Vector<float, NUM_AXES> unallocated_control = _control_allocation[matrix_index]->getControlSetpoint() -
+				allocated_control;
+		control_allocator_status.unallocated_torque[0] = unallocated_control(0);
+		control_allocator_status.unallocated_torque[1] = unallocated_control(1);
+		control_allocator_status.unallocated_torque[2] = unallocated_control(2);
+		control_allocator_status.unallocated_thrust[0] = unallocated_control(3);
+		control_allocator_status.unallocated_thrust[1] = unallocated_control(4);
+		control_allocator_status.unallocated_thrust[2] = unallocated_control(5);
 
-	// Allocation success flags
-	control_allocator_status.torque_setpoint_achieved = (Vector3f(control_allocator_status.unallocated_torque[0],
-			control_allocator_status.unallocated_torque[1],
-			control_allocator_status.unallocated_torque[2]).norm_squared() < 1e-6f);
-	control_allocator_status.thrust_setpoint_achieved = (Vector3f(control_allocator_status.unallocated_thrust[0],
-			control_allocator_status.unallocated_thrust[1],
-			control_allocator_status.unallocated_thrust[2]).norm_squared() < 1e-6f);
+		// override control_allocator_status in customized saturation logic for certain effectiveness types
+		_actuator_effectiveness->getUnallocatedControl(matrix_index, control_allocator_status);
+
+		// Allocation success flags
+		control_allocator_status.torque_setpoint_achieved = (Vector3f(control_allocator_status.unallocated_torque[0],
+				control_allocator_status.unallocated_torque[1],
+				control_allocator_status.unallocated_torque[2]).norm_squared() < 1e-6f);
+		control_allocator_status.thrust_setpoint_achieved = (Vector3f(control_allocator_status.unallocated_thrust[0],
+				control_allocator_status.unallocated_thrust[1],
+				control_allocator_status.unallocated_thrust[2]).norm_squared() < 1e-6f);
+	}
 
 	// Actuator saturation
 	const ActuatorVector &actuator_sp = _control_allocation[matrix_index]->getActuatorSetpoint();

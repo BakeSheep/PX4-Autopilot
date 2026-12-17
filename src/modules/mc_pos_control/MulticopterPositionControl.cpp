@@ -304,6 +304,7 @@ void MulticopterPositionControl::parameters_update(bool force)
 		_takeoff.setSpoolupTime(_param_com_spoolup_time.get());
 		_takeoff.setTakeoffRampTime(_param_mpc_tko_ramp_t.get());
 		_takeoff.generateInitialRampValue(_param_mpc_z_vel_p_acc.get());
+		_control.setVectoredMode(_vec_was_active && _param_mc_vec_en.get(), _param_mc_vec_acc_xy.get(), _param_mc_vec_acc_z.get());
 	}
 }
 
@@ -566,6 +567,131 @@ void MulticopterPositionControl::Run()
 				_control.resetIntegralXY();
 			}
 
+			// Determine whether vectored mode is currently active (unified with ControlAllocator & Sticks)
+			Quatf measured_q{};
+			manual_control_setpoint_s man{};
+			const bool have_man = _manual_control_setpoint_sub.copy(&man) && man.valid;
+			vehicle_status_s v_status{};
+			const bool have_status = _vehicle_status_sub.copy(&v_status);
+			const bool in_land_or_rtl = have_status && (
+							    (v_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_LAND)
+							    || (v_status.nav_state == vehicle_status_s::NAVIGATION_STATE_DESCEND)
+							    || (v_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL)
+							    || (v_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_PRECLAND));
+
+			bool switch_allows_vec = false;
+
+			if (_param_mc_vec_en.get()) {
+				const int32_t mode_sw = _param_mc_vec_mode_sw.get();
+
+				if (mode_sw == 0) {
+					switch_allows_vec = true;
+
+				} else if (mode_sw >= 1 && mode_sw <= 6 && have_man) {
+					const float aux_vals[6] {man.aux1, man.aux2, man.aux3, man.aux4, man.aux5, man.aux6};
+					const float mode_aux = aux_vals[mode_sw - 1];
+					switch_allows_vec = PX4_ISFINITE(mode_aux) && (mode_aux > 0.25f);
+				}
+			}
+
+			const bool vec_active = switch_allows_vec && !in_land_or_rtl;
+
+			if (vec_active != _vec_was_active) {
+				_control.setVectoredMode(vec_active, _param_mc_vec_acc_xy.get(), _param_mc_vec_acc_z.get());
+				_control.resetIntegralXY();
+				_vec_target_rp.setZero();
+				_vec_cmd_rp.setZero();
+				_vec_was_active = vec_active;
+			}
+
+			if (vec_active) {
+				vehicle_attitude_s v_att{};
+
+				if (_vehicle_attitude_sub.copy(&v_att)) {
+					measured_q = Quatf(v_att.q);
+				}
+
+				control_allocator_status_s ca_status{};
+
+				if (_control_allocator_status_sub.copy(&ca_status)
+				    && measured_q.isAllFinite() && measured_q.norm_squared() > 1e-6f) {
+					const Vector3f unalloc_frd(ca_status.unallocated_thrust);
+					_control.setUnallocatedThrustWorld(Dcmf(measured_q.normalized()) * unalloc_frd);
+
+				} else {
+					_control.setUnallocatedThrustWorld(Vector3f{});
+				}
+
+				if (!_vehicle_control_mode.flag_armed || _vehicle_land_detected.landed) {
+					_vec_airborne = false;
+					_vec_target_rp.setZero();
+					_vec_cmd_rp.setZero();
+
+					if (PX4_ISFINITE(states.position(2))) {
+						_vec_takeoff_origin_z = states.position(2);
+						_vec_origin_valid = true;
+					}
+
+				} else {
+					if (!_vec_origin_valid && PX4_ISFINITE(states.position(2))) {
+						_vec_takeoff_origin_z = states.position(2);
+						_vec_origin_valid = true;
+					}
+
+					// NED Z is down: height above ground origin = origin_z - z
+					const bool above_tko_hgt = _vec_origin_valid && PX4_ISFINITE(states.position(2))
+								   && (_vec_takeoff_origin_z - states.position(2) >= _param_mc_vec_tko_hgt.get());
+
+					if (above_tko_hgt) {
+						_vec_airborne = true;
+					}
+
+					// Auto-level when descending below takeoff threshold or when landing is suspected (prevents tilted rollover)
+					if (_vehicle_land_detected.maybe_landed || !above_tko_hgt) {
+						_vec_target_rp.setZero();
+
+					} else {
+						// HotRC right-stick 3-position switch: Low=translate, Mid=rate-integrate roll/pitch, High=level reset
+						const int32_t sw = _param_mc_vec_att_sw.get();
+
+						if (sw >= 1 && sw <= 6 && have_man) {
+							const float aux_vals[6] {man.aux1, man.aux2, man.aux3, man.aux4, man.aux5, man.aux6};
+							const float aux = aux_vals[sw - 1];
+
+							if (PX4_ISFINITE(aux)) {
+								if (aux > 0.5f) {
+									_vec_target_rp.setZero();
+
+								} else if (fabsf(aux) <= 0.5f) {
+									const float dz = _param_man_deadzone.get();
+									const float r_in = PX4_ISFINITE(man.roll) ? math::deadzone(man.roll, dz) : 0.f;
+									const float p_in = PX4_ISFINITE(man.pitch) ? math::deadzone(man.pitch, dz) : 0.f;
+									const float rate_rad = math::radians(_param_mc_vec_att_rate.get());
+									// FRD: +roll = right wing down, pushing stick forward (+pitch) = nose down (-pitch FRD)
+									_vec_target_rp(0) += r_in * rate_rad * dt;
+									_vec_target_rp(1) -= p_in * rate_rad * dt;
+
+									const float axis_lim = math::radians(_param_mc_vec_att_max.get());
+									const float sum_lim = math::radians(_param_mc_vec_att_sum.get());
+									_vec_target_rp(0) = math::constrain(_vec_target_rp(0), -axis_lim, axis_lim);
+									_vec_target_rp(1) = math::constrain(_vec_target_rp(1), -axis_lim, axis_lim);
+									const float abs_sum = fabsf(_vec_target_rp(0)) + fabsf(_vec_target_rp(1));
+
+									if (abs_sum > sum_lim && abs_sum > 1e-6f) {
+										_vec_target_rp *= (sum_lim / abs_sum);
+									}
+								}
+							}
+						}
+					}
+				}
+
+				const Vector2f desired_rp = _vec_airborne ? _vec_target_rp : Vector2f{};
+				const float max_slew = math::radians(_param_mc_vec_att_slew.get()) * dt;
+				_vec_cmd_rp(0) += math::constrain(desired_rp(0) - _vec_cmd_rp(0), -max_slew, max_slew);
+				_vec_cmd_rp(1) += math::constrain(desired_rp(1) - _vec_cmd_rp(1), -max_slew, max_slew);
+			}
+
 			_control.setState(states);
 
 			const hrt_abstime now = hrt_absolute_time();
@@ -607,7 +733,13 @@ void MulticopterPositionControl::Run()
 
 			// Publish attitude setpoint output
 			vehicle_attitude_setpoint_s attitude_setpoint{};
-			_control.getAttitudeSetpoint(attitude_setpoint);
+
+			if (vec_active) {
+				_control.getVectoredAttitudeSetpoint(measured_q, _vec_cmd_rp, attitude_setpoint);
+
+			} else {
+				_control.getAttitudeSetpoint(attitude_setpoint);
+			}
 			attitude_setpoint.timestamp = hrt_absolute_time();
 			_vehicle_attitude_setpoint_pub.publish(attitude_setpoint);
 
@@ -616,6 +748,12 @@ void MulticopterPositionControl::Run()
 			_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed, _vehicle_land_detected.landed, false, 10.f, true,
 						    vehicle_local_position.timestamp_sample);
 			_control.resetIntegral();
+			_vec_airborne = false;
+			_vec_was_active = false;
+			_vec_origin_valid = false;
+			_vec_target_rp.setZero();
+			_vec_cmd_rp.setZero();
+			_control.setVectoredMode(false, _param_mc_vec_acc_xy.get(), _param_mc_vec_acc_z.get());
 		}
 
 		// Publish takeoff status

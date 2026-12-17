@@ -65,6 +65,29 @@ bool Sticks::checkAndUpdateStickInputs()
 		// valid stick inputs are required
 		_input_available = manual_control_setpoint.valid && _positions.isAllFinite();
 
+		// In vectored mode with the 3-pos AUX switch in mid position, the right stick
+		// adjusts body roll/pitch while horizontal translation commands zero (brake & lock XY).
+		if (_input_available && _param_mc_vec_en.get()) {
+			const int32_t mode_sw = _param_mc_vec_mode_sw.get();
+			bool mode_enabled = (mode_sw == 0);
+
+			if (mode_sw >= 1 && mode_sw <= 6) {
+				const float mode_aux = _aux_positions(mode_sw - 1);
+				mode_enabled = PX4_ISFINITE(mode_aux) && (mode_aux > 0.25f);
+			}
+
+			const int32_t sw = _param_mc_vec_att_sw.get();
+
+			if (mode_enabled && sw >= 1 && sw <= 6) {
+				const float aux = _aux_positions(sw - 1);
+
+				if (PX4_ISFINITE(aux) && fabsf(aux) <= 0.5f) {
+					_positions(0) = 0.f;
+					_positions(1) = 0.f;
+				}
+			}
+		}
+
 	} else {
 		failsafe_flags_s failsafe_flags;
 

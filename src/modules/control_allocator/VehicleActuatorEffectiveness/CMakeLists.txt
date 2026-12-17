@@ -1,6 +1,8 @@
 px4_add_library(VehicleActuatorEffectiveness
 	ActuatorEffectivenessUUV.cpp
 	ActuatorEffectivenessUUV.hpp
+	ActuatorEffectivenessVectoredQuad.cpp
+	ActuatorEffectivenessVectoredQuad.hpp
 	ActuatorEffectivenessControlSurfaces.cpp
 	ActuatorEffectivenessControlSurfaces.hpp
 	ActuatorEffectivenessCustom.cpp
@@ -38,6 +40,7 @@ target_include_directories(VehicleActuatorEffectiveness PUBLIC ${CMAKE_CURRENT_S
 target_link_libraries(VehicleActuatorEffectiveness
 	PRIVATE
 		ActuatorEffectiveness
+		ControlAllocation
 		mathlib
 		PID
 )
